@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+pair_verdict.py - physical binary vs optical alignment for a Gaia DR3 pair.
+Combines Nugent 2022 (inverse-parallax distances, law of cosines 3D separation,
+parallax-error overlap -> minimized separation, 2,000 AU binary limit,
+Nouh & Sharaf d_max = 2500*M^1.54, Kepler-3 periods) with the amateur 3-step
+filter (parallax sigma/percent agreement, projected separation rho[arcsec]*
+d[pc] = AU with 2,000 / 15,000 / 20,000 AU tiers, proper-motion gatekeeper
+v_t = 0.00474047 * dPM[mas/yr] * d[pc] km/s, rescue rule, vetted RV).
+Observer rule: skip ONLY when all evidence points to optical.
+
+FINAL-REVIEW CHANGES (Partner check, all source-supported):
+ (1) distance gate uses sigma when DR3 parallax_error exists; %/0.4-mas rules
+     are fallbacks only (doc critique: use dPlx in sigma units).
+ (2) "too wide + distance fail" SKIP now requires a PM gate failure; rescue no
+     longer requires sep_wide (was dead code).
+ (3) all SKIP branches guarded by not astrom_corrupt (RUWE>1.4, rho<1.5",
+     duplicated_source bias parallaxes - Tokovinin note + Nugent p.45).
+ (4) rescue rule also fires for rho<5" or nsig<5 (else pct<25%) close-double
+     parallax bias (doc rescue note).
+ (5) noisy_plx (parallax < 0.5 mas) blocks distance-based SKIPs (doc pre-check).
+ (6) sigma_dmu propagated along the dPM vector, not quadrature-summed.
+"""
+
+import sys
+import math
+import warnings
+
+import numpy as np
+import astropy.units as u
+from astropy.coordinates import SkyCoord
+from astropy.utils.exceptions import AstropyWarning
+from astroquery.gaia import Gaia
+
+warnings.filterwarnings("ignore", category=AstropyWarning)
+warnings.filterwarnings("ignore", category=u.UnitsWarning)
+
+TARGET_TABLE = "gaiadr3.gaia_source"
+COLUMNS = (
+    "source_id, ra, dec, parallax, parallax_error, "
+    "pmra, pmdec, pmra_error, pmdec_error, "
+    "radial_velocity, radial_velocity_error, "
+    "phot_g_mean_mag, bp_rp, teff_gspphot, "
+    "ruwe, non_single_star, duplicated_source"
+)
+
+AU_PER_PC = 206265.0
+KMS_PER_MASYR_PC = 4.74047e-3   # km/s per (mas/yr * pc); 4.74047 km/s per (arcsec/yr * pc)
+
+PLX_PRECHECK_LOW_MAS = 0.5
+PLX_PRECHECK_MID_MAS = 1.0
+REGIME_3D_PC = 150.0
+NSIGMA_LIMIT = 3.0
+PLX_PCT_LIMIT = 15.0
+PLX_ABS_FLOOR_MAS = 0.4
+SEP_TIGHT_AU = 2000.0
+SEP_CPM_AU = 15000.0
+SEP_WIDE_AU = 20000.0
+VT_GOLD = 1.5
+VT_CPM = 3.0
+VT_KEEP = 5.0
+VT_ORBITAL = 8.0
+VT_GATE = 4.0
+VT_HARD_REJECT = 10.0
+RESCUE_VT = 1.5
+RESCUE_PM_MIN = 15.0
+RESCUE_DPA_DEG = 5.0
+RESCUE_PCT_MAX = 25.0
+NUGENT_LARGE_ERR_PC = 2.5
+RUWE_LIMIT = 1.4
+RVS_BLEND_SEP = 5.0
+CLOSE_PAIR_SEP = 1.5
+
+
+def _valid(x):
+    return x is not None and not (isinstance(x, float) and math.isnan(x))
+
+
+def _v(x, default=0.0):
+    return float(x) if _valid(x) else default
+
+
+def get_user_input():
+    if len(sys.argv) >= 3:
+        p_id, s_id = sys.argv[1].strip(), sys.argv[2].strip()
+    else:
+        print("\n--- Gaia DR3 Pair Verdict (Nugent 2022 + 3-Step Method) ---")
+        p_id = input("Enter PRIMARY DR3 source_id:   ").strip()
+        s_id = input("Enter SECONDARY DR3 source_id: ").strip()
+    if not p_id or not s_id:
+        sys.exit("Error: Both IDs required.")
+    if p_id == s_id:
+        sys.exit("Error: Identical IDs entered.")
+    try:
+        return int(p_id), int(s_id)
+    except ValueError:
+        sys.exit("Error: Source IDs must be integers.")
+
+
+def fetch_pair_data(id1, id2):
+    print("\n... Fetching raw data from Gaia DR3 ...")
+    query = f"SELECT {COLUMNS} FROM {TARGET_TABLE} WHERE source_id IN ({id1}, {id2})"
+    try:
+        job = Gaia.launch_job(query)
+        results = job.get_results()
+        if len(results) < 2:
+            return None, None
+
+        def clean_row(row):
+            data = {}
+            for col in results.colnames:
+                val = row[col]
+                if np.ma.is_masked(val):
+                    data[col] = np.nan
+                elif isinstance(val, u.Quantity):
+                    data[col] = float(val.value)
+                elif isinstance(val, (bool, np.bool_)):
+                    data[col] = bool(val)
+                elif isinstance(val, (int, np.integer)):
+                    data[col] = int(val)
+                else:
+                    data[col] = float(val)
+            return data
+
+        rows_by_id = {int(row["source_id"]): row for row in results}
+        if id1 not in rows_by_id or id2 not in rows_by_id:
+            return None, None
+        return clean_row(rows_by_id[id1]), clean_row(rows_by_id[id2])
+    except Exception as e:
+        print(f"Query Error: {e}")
+        return None, None
+
+
+def decode_nss(nss_val):
+    if not _valid(nss_val) or int(nss_val) == 0:
+        return "0 (single-star solution)"
+    code = int(nss_val)
+    labels = []
+    if code & 1: labels.append("Astrometric Binary")
+    if code & 2: labels.append("Spectroscopic Binary (SB)")
+    if code & 4: labels.append("Eclipsing Binary")
+    return f"{code} ({', '.join(labels)})"
+
+
+def print_raw_data(label, s):
+    print(f"\n--- {label} raw Gaia DR3 data ---")
+    print(f"  source_id : {s['source_id']}")
+    print(f"  RA/Dec    : {s['ra']:.6f}, {s['dec']:.6f} deg")
+    print(f"  parallax  : {s['parallax']:.5f} +/- {_v(s['parallax_error']):.5f} mas")
+    print(f"  pm        : RA {s['pmra']:.3f} +/- {_v(s['pmra_error']):.3f}, "
+          f"Dec {s['pmdec']:.3f} +/- {_v(s['pmdec_error']):.3f} mas/yr")
+    if _valid(s.get("radial_velocity")):
+        print(f"  RV        : {s['radial_velocity']:.2f} +/- {_v(s.get('radial_velocity_error')):.2f} km/s")
+    else:
+        print("  RV        : not available")
+    g = f"{s['phot_g_mean_mag']:.3f}" if _valid(s.get("phot_g_mean_mag")) else "N/A"
+    t = f"{s['teff_gspphot']:.0f} K" if _valid(s.get("teff_gspphot")) else "N/A"
+    print(f"  G mag/Teff: {g} / {t}")
+    print(f"  RUWE      : {_v(s.get('ruwe'), 1.0):.3f}")
+    print(f"  non_single_star: {decode_nss(s.get('non_single_star'))}")
+    if s.get("duplicated_source"):
+        print("  duplicated_source: True (possible close-pair processing issue)")
+
+
+def estimate_mass(gmag, d_pc):
+    if not _valid(gmag) or d_pc <= 0:
+        return 1.0
+    M_G = gmag - 5.0 * math.log10(d_pc) + 5.0
+    L = 10.0 ** (0.4 * (4.67 - M_G))
+    if L < 0.03:
+        m = (L / 0.23) ** (1.0 / 2.3)
+    elif L < 16.0:
+        m = L ** 0.25
+    else:
+        m = (L / 1.4) ** (1.0 / 3.5)
+    return min(max(m, 0.08), 25.0)
+
+
+def kepler_period_yr(a_au, m_tot):
+    if a_au <= 0 or m_tot <= 0:
+        return float("nan")
+    return math.sqrt(a_au ** 3 / m_tot)
+
+
+def escape_velocity_kms(a_au, m_tot):
+    if a_au <= 0 or m_tot <= 0:
+        return float("nan")
+    return math.sqrt(1774.25 * m_tot / a_au)
+
+
+def analyze_pair(s1, s2):
+    print("\n" + "=" * 72)
+    print("STEP-BY-STEP COMBINED ANALYSIS (Nugent 2022 + 3-Step Method)")
+    print("=" * 72)
+
+    c1 = SkyCoord(ra=s1["ra"] * u.deg, dec=s1["dec"] * u.deg, frame="icrs")
+    c2 = SkyCoord(ra=s2["ra"] * u.deg, dec=s2["dec"] * u.deg, frame="icrs")
+    sep = c1.separation(c2).arcsec
+    pa = c1.position_angle(c2).deg
+
+    ruwe1, ruwe2 = _v(s1.get("ruwe"), 1.0), _v(s2.get("ruwe"), 1.0)
+    high_ruwe = ruwe1 > RUWE_LIMIT or ruwe2 > RUWE_LIMIT
+    dup_src = bool(s1.get("duplicated_source") or s2.get("duplicated_source"))
+    astrom_corrupt = high_ruwe or sep < CLOSE_PAIR_SEP or dup_src
+    nss1 = int(s1["non_single_star"]) if _valid(s1.get("non_single_star")) else 0
+    nss2 = int(s2["non_single_star"]) if _valid(s2.get("non_single_star")) else 0
+    has_nss = nss1 > 0 or nss2 > 0
+    has_sb = bool((nss1 & 2) or (nss2 & 2))
+    if high_ruwe:
+        print(f"\n[!] RUWE > {RUWE_LIMIT} ({ruwe1:.2f}, {ruwe2:.2f}): possible inner subsystem;")
+        print("    parallax/PM may be biased. (RUWE ~1 is NEUTRAL for wide pairs.)")
+    if has_nss:
+        print(f"[!] non_single_star flags: primary {decode_nss(nss1)} | secondary {decode_nss(nss2)}")
+        print("    -> possible hierarchical multiple if the pair is physical.")
+    if sep < CLOSE_PAIR_SEP:
+        print(f"[!] rho = {sep:.3f}\" < 1.5\": close-pair astrometry caution (Nugent p.45).")
+
+    p1, p2 = s1.get("parallax"), s2.get("parallax")
+    has_plx = _valid(p1) and _valid(p2) and p1 > 0 and p2 > 0
+    if not has_plx:
+        print("\n[!] Missing/non-positive parallax -> distance tests impossible.")
+        print("FINAL VERDICT: KEEP ON LIST (INDETERMINATE - insufficient parallax data;")
+        print("  observer rule: cannot confirm optical, so the pair stays).")
+        return "KEEP (indeterminate)"
+
+    e1, e2 = _v(s1.get("parallax_error"), float("nan")), _v(s2.get("parallax_error"), float("nan"))
+    nsig_ok = _valid(e1) and _valid(e2) and (e1 > 0 or e2 > 0)
+
+    noisy_plx = p1 < PLX_PRECHECK_LOW_MAS or p2 < PLX_PRECHECK_LOW_MAS
+    if noisy_plx:
+        print(f"\n[!] Pre-check: parallax < {PLX_PRECHECK_LOW_MAS} mas (d > ~2000 pc): Gaia")
+        print("    parallaxes too noisy for simple filtering; treat distance tests cautiously.")
+    elif p1 < PLX_PRECHECK_MID_MAS or p2 < PLX_PRECHECK_MID_MAS:
+        print(f"\n[i] Pre-check: parallax 0.5-1.0 mas (1000-2000 pc); rely on sigma & PM gates.")
+
+    d1 = 1000.0 / p1
+    d2 = 1000.0 / p2
+    d1e = d1 * e1 / p1 if _valid(e1) else 0.0
+    d2e = d2 * e2 / p2 if _valid(e2) else 0.0
+    mean_d = 0.5 * (d1 + d2)
+    mean_p = 0.5 * (p1 + p2)
+
+    dplx = abs(p1 - p2)
+    pct = 100.0 * dplx / mean_p if mean_p > 0 else float("inf")
+    nsig = dplx / math.hypot(e1, e2) if nsig_ok else float("nan")
+    tol = max(PLX_ABS_FLOOR_MAS, 0.10 * mean_p)
+    tol_pass = dplx < tol
+
+    delta_d = abs(d1 - d2)
+    combined_e = d1e + d2e
+    overlap = delta_d <= combined_e
+    large_err = (d1e >= NUGENT_LARGE_ERR_PC) or (d2e >= NUGENT_LARGE_ERR_PC)
+
+    print("\n[Step 1] Distances (d = 1000/parallax[mas]) and parallax agreement")
+    print(f"  Star 1: {d1:.4f} +/- {d1e:.4f} pc   Star 2: {d2:.4f} +/- {d2e:.4f} pc   mean {mean_d:.4f} pc")
+    print(f"  |d_plx| = {dplx:.4f} mas = {pct:.2f}% of mean  (<{PLX_PCT_LIMIT:.0f}% rule: "
+          f"{'PASS' if pct < PLX_PCT_LIMIT else 'FAIL'})")
+    if nsig_ok:
+        print(f"  sigma test: {nsig:.2f} sigma  (<{NSIGMA_LIMIT:.0f}: {'PASS' if nsig < NSIGMA_LIMIT else 'FAIL'})")
+    print(f"  worked-example tolerance: {dplx:.4f} < max(0.4, 10%*mean) = {tol:.4f} mas: "
+          f"{'PASS' if tol_pass else 'FAIL'}")
+    print(f"  Nugent overlap: |d1-d2| = {delta_d:.4f} pc vs e1+e2 = {combined_e:.4f} pc -> {overlap}")
+    if large_err:
+        print(f"  [!] Nugent caution: distance uncertainty >= {NUGENT_LARGE_ERR_PC} pc "
+              f"(HJ 4487 / STF 1652 / STF 2373 rule): equidistant assumption is weak alone.")
+    print("  (never convert d_plx into a fixed AU depth cut at large distance - noise, not physics)")
+
+    proj_au = sep * mean_d
+    a_au, b_au = d1 * AU_PER_PC, d2 * AU_PER_PC
+    th = math.radians(sep / 3600.0)
+    spatial_au = math.sqrt((a_au - b_au) ** 2 + 4.0 * a_au * b_au * math.sin(0.5 * th) ** 2)
+    if overlap:
+        d_common = max(d1 - d1e, d2 - d2e)
+        min_sep_au = sep * d_common
+        min_note = "equidistant within parallax errors (Nugent Table 2)"
+    else:
+        gap_pc = max(0.0, delta_d - combined_e)
+        min_sep_au = math.hypot(proj_au, gap_pc * AU_PER_PC)
+        min_note = "closest 3D approach allowed by parallax errors (no overlap)"
+
+    print("\n[Step 2] Separations")
+    print(f"  rho = {sep:.4f}\"  (PA = {pa:.2f} deg)")
+    print(f"  projected  rho*d_mean        : {proj_au:,.0f} AU")
+    print(f"  law-of-cosines 3D (nominal) : {spatial_au:,.0f} AU")
+    print(f"  minimum possible separation : {min_sep_au:,.0f} AU  [{min_note}]")
+    if mean_d > REGIME_3D_PC:
+        sig_au = math.hypot(d1e, d2e) * AU_PER_PC
+        print(f"  [!] >{REGIME_3D_PC:.0f} pc: parallax noise trap - line-of-sight 1-sigma is")
+        print(f"      +/-{sig_au:,.0f} AU; nominal 3D separation is noise, not physics.")
+
+    pm_ok = all(_valid(s.get(k)) for s in (s1, s2) for k in ("pmra", "pmdec"))
+    if pm_ok:
+        dpmra = s1["pmra"] - s2["pmra"]
+        dpmdec = s1["pmdec"] - s2["pmdec"]
+        dmu = math.hypot(dpmra, dpmdec)
+        mu1 = math.hypot(s1["pmra"], s1["pmdec"])
+        mu2 = math.hypot(s2["pmra"], s2["pmdec"])
+        rpm = dmu / max(mu1, mu2) if max(mu1, mu2) > 0 else float("nan")
+        pa1 = math.degrees(math.atan2(s1["pmra"], s1["pmdec"])) % 360.0
+        pa2 = math.degrees(math.atan2(s2["pmra"], s2["pmdec"])) % 360.0
+        dpa = min(abs(pa1 - pa2), 360.0 - abs(pa1 - pa2))
+        vt = KMS_PER_MASYR_PC * dmu * mean_d
+        sa2 = _v(s1.get("pmra_error")) ** 2 + _v(s2.get("pmra_error")) ** 2
+        sd2 = _v(s1.get("pmdec_error")) ** 2 + _v(s2.get("pmdec_error")) ** 2
+        sig_dmu = (math.sqrt((dpmra ** 2 * sa2 + dpmdec ** 2 * sd2) / dmu ** 2)
+                   if dmu > 0 else math.sqrt(0.5 * (sa2 + sd2)))
+        vt_err = KMS_PER_MASYR_PC * sig_dmu * mean_d
+        print("\n[Step 3] Proper motion / tangential relative velocity (gatekeeper)")
+        print(f"  |PM| = {mu1:.3f} / {mu2:.3f} mas/yr toward PA {pa1:.2f} / {pa2:.2f} deg")
+        print(f"  vector dPM = {dmu:.4f} +/- {sig_dmu:.4f} mas/yr; rPM = {rpm:.3f}; dir diff = {dpa:.2f} deg")
+        print(f"  v_t = 0.00474047 * dPM[mas/yr] * d_mean[pc] = {vt:.3f} +/- {vt_err:.3f} km/s")
+        print(f"  tiers: gold <={VT_GOLD}, CPM <{VT_CPM}, keep <{VT_KEEP}, orbital <{VT_ORBITAL} (only if <2000 AU),")
+        print(f"         optical gate >={VT_GATE}, hard reject >{VT_HARD_REJECT} km/s")
+    else:
+        dmu = mu1 = mu2 = rpm = dpa = vt = float("nan")
+        vt_err = 0.0
+        print("\n[Step 3] Proper-motion data missing for one or both stars.")
+
+    rv1, rv2 = s1.get("radial_velocity"), s2.get("radial_velocity")
+    print("\n[Step 4] Radial velocities (supporting diagnostic ONLY)")
+    if _valid(rv1) and _valid(rv2):
+        drv = abs(rv1 - rv2)
+        print(f"  RV = {rv1:.2f} / {rv2:.2f} km/s -> |dRV| = {drv:.2f} km/s")
+        reasons = []
+        if has_sb or has_nss or high_ruwe:
+            reasons.append("non_single_star/SB/high RUWE (inner orbital wobble)")
+        if sep < RVS_BLEND_SEP:
+            reasons.append(f"rho = {sep:.2f}\" < 5\" (slitless RVS spectral blending)")
+        if reasons:
+            print("  [!] RV not trusted here: " + "; ".join(reasons))
+        print("  Per Nugent, similar PM/RV alone is NOT proof of binarity; RV never declares optical.")
+    else:
+        print("  RV not available for both stars (2D gates used).")
+
+    m1 = estimate_mass(s1.get("phot_g_mean_mag"), mean_d)
+    m2 = estimate_mass(s2.get("phot_g_mean_mag"), mean_d)
+    mtot = m1 + m2
+    m_pri = max(m1, m2)
+    nouh_sharaf_au = 2500.0 * (m_pri ** 1.54)
+    vesc_proj = escape_velocity_kms(proj_au, mtot)
+    print("\n[Step 5] Masses / binding / period (Nugent Eq. [1] & [2])")
+    print(f"  rough masses ~ {m1:.2f} + {m2:.2f} = {mtot:.2f} Msun (from absolute G mag)")
+    print(f"  Nouh & Sharaf d_max = 2500*M_pri^1.54 ~ {nouh_sharaf_au:,.0f} AU  (Nugent uses 2,000 AU limit)")
+    print(f"  v_esc at projected sep: {vesc_proj:.2f} km/s (vs v_t = {vt:.2f} km/s if PM available)")
+    print(f"  Kepler-3 period: {kepler_period_yr(proj_au, mtot):,.0f} yr (projected), "
+          f"{kepler_period_yr(spatial_au, mtot):,.0f} yr (nominal 3D)")
+
+    depth_consistent = overlap or (nsig < NSIGMA_LIMIT if nsig_ok else (pct < PLX_PCT_LIMIT or tol_pass))
+    depth_diff = (not overlap) and (nsig >= NSIGMA_LIMIT if nsig_ok else (pct >= PLX_PCT_LIMIT and not tol_pass))
+    clean_depth_diff = (not overlap) and nsig_ok and nsig >= 5.0
+
+    sep_tight = (min_sep_au <= SEP_TIGHT_AU) or (proj_au <= SEP_TIGHT_AU)
+    sep_wide = (min_sep_au <= SEP_WIDE_AU) or (proj_au <= SEP_WIDE_AU)
+    sep_cpm_tier = proj_au <= SEP_CPM_AU
+
+    if pm_ok:
+        gold = vt <= VT_GOLD
+        cpm_pass = vt < VT_CPM
+        keep_pass = vt < VT_KEEP
+        orbital_ok = sep_tight and vt < VT_ORBITAL
+        bound_like = _valid(vesc_proj) and ((vt <= vesc_proj) or (vt - 2 * vt_err <= vesc_proj))
+        hard_fail = (vt > VT_HARD_REJECT) and (vt - 2 * vt_err > VT_KEEP)
+        gate_fail = (vt >= VT_GATE) and (not orbital_ok) and (not bound_like)
+        rescue = (vt <= RESCUE_VT and min(mu1, mu2) >= RESCUE_PM_MIN and dpa <= RESCUE_DPA_DEG
+                  and (astrom_corrupt or sep < RVS_BLEND_SEP
+                       or (nsig < 5.0 if nsig_ok else pct < RESCUE_PCT_MAX)))
+    else:
+        gold = cpm_pass = keep_pass = orbital_ok = bound_like = hard_fail = gate_fail = rescue = False
+    nugent_close = overlap and min_sep_au <= SEP_TIGHT_AU and not large_err
+
+    print("\n" + "=" * 72)
+    print("EVIDENCE SUMMARY")
+    print("=" * 72)
+    print(f"  Distance gate : {'PASS' if depth_consistent else 'FAIL'} "
+          f"(overlap={overlap}, {nsig if nsig_ok else float('nan'):.2f} sigma, {pct:.1f}%)")
+    print(f"  Separation    : {'TIGHT <2000 AU' if sep_tight else ('WIDE <20000 AU' if sep_wide else '>20000 AU')} "
+          f"(projected {proj_au:,.0f} AU, min {min_sep_au:,.0f} AU)")
+    if pm_ok:
+        print(f"  PM gate       : v_t = {vt:.2f} +/- {vt_err:.2f} km/s, rPM = {rpm:.3f} -> "
+              f"{'GOLD' if gold else ('KEEP' if keep_pass else ('HARD FAIL' if hard_fail else 'marginal'))}")
+    else:
+        print("  PM gate       : no data")
+    if rescue and not depth_consistent:
+        print("  PM rescue rule: ACTIVE")
+
+    reasons = []
+    if clean_depth_diff and not rescue and min_sep_au > SEP_WIDE_AU and not astrom_corrupt and not noisy_plx:
+        verdict = "SKIP - OPTICAL ALIGNMENT (resolved depth separation)"
+        reasons.append(f"Parallaxes cleanly resolved at different depths ({nsig:.1f} sigma, {pct:.1f}%, no overlap; "
+                       f"min 3D sep {min_sep_au:,.0f} AU > {SEP_WIDE_AU:.0f} AU). Nugent: distance is the key factor - "
+                       "similar PMs do not bind stars parsecs apart (STF 1669AB/STF 1690 rule).")
+    elif depth_diff and not rescue and min_sep_au > SEP_WIDE_AU and (hard_fail or gate_fail) \
+            and not astrom_corrupt and not noisy_plx:
+        verdict = "SKIP - OPTICAL ALIGNMENT (depth + velocity mismatch)"
+        reasons.append(f"Distances disagree ({nsig:.1f} sigma, {pct:.1f}%) with min separation {min_sep_au:,.0f} AU, "
+                       f"and relative speed v_t = {vt:.2f} km/s is too high.")
+    elif pm_ok and hard_fail and not bound_like and not rescue and not nugent_close and not astrom_corrupt:
+        verdict = "SKIP - OPTICAL FLYBY (high relative velocity)"
+        reasons.append(f"v_t = {vt:.2f} km/s > {VT_HARD_REJECT:.0f} km/s; random field stars pass at 20-60 km/s; "
+                       f"far above v_esc = {vesc_proj:.2f} km/s at {proj_au:,.0f} AU.")
+    elif not sep_wide and not depth_consistent and not rescue and pm_ok and (hard_fail or gate_fail) \
+            and not astrom_corrupt and not noisy_plx:
+        verdict = "SKIP - OPTICAL ALIGNMENT (too wide + distances/PM disagree)"
+        reasons.append(f"Separation {proj_au:,.0f} AU exceeds the {SEP_WIDE_AU:.0f} AU wide limit, parallaxes "
+                       f"disagree ({pct:.1f}%, {nsig:.1f} sigma), and v_t = {vt:.2f} km/s fails PM gate.")
+    elif depth_consistent and sep_tight and pm_ok and (gold or keep_pass or orbital_ok or bound_like) \
+            and not (large_err and not gold):
+        verdict = "KEEP - HIGH PRIORITY (prime physical binary candidate, < 2,000 AU)"
+        reasons.append(f"Consistent distance ({pct:.1f}%, {nsig:.2f} sigma), tight separation "
+                       f"({min_sep_au:,.0f} AU min / {proj_au:,.0f} AU projected), bound-compatible v_t = {vt:.2f} km/s.")
+    elif rescue and not depth_consistent:
+        verdict = "KEEP - RESCUED BY PROPER MOTION (close-double parallax bias likely)"
+        reasons.append(f"Parallax slightly off ({pct:.1f}%, {nsig:.2f} sigma) but v_t = {vt:.2f} km/s, both |PM| "
+                       f">= {RESCUE_PM_MIN:.0f} mas/yr, direction diff {dpa:.1f} deg: matching PM rescues it.")
+    elif depth_consistent and sep_wide and pm_ok and (gold or cpm_pass or bound_like):
+        tier = "2,000-15,000 AU CPM tier" if sep_cpm_tier else "15,000-20,000 AU"
+        verdict = f"KEEP - WIDE CPM / PHYSICAL PAIR ({tier})"
+        reasons.append(f"Consistent distance, separation {proj_au:,.0f} AU (beyond Nugent's 2,000 AU orbital limit, "
+                       f"so little PA/sep motion expected), co-moving v_t = {vt:.2f} km/s.")
+        if large_err:
+            reasons.append("Caution: large distance errors - classification rests mainly on co-motion.")
+    elif depth_consistent and not sep_wide and pm_ok and gold:
+        verdict = "KEEP - ULTRA-WIDE CO-MOVING PAIR (> 20,000 AU)"
+        reasons.append(f"Beyond the wide-binary gate but identical distance and v_t = {vt:.2f} km/s: common-origin "
+                       "co-moving pair (Jimenez-Esteban regime), not a random optical alignment.")
+    else:
+        verdict = "KEEP - QUESTIONABLE (mixed evidence; observer rule keeps the pair)"
+        if nugent_close and pm_ok and not gold:
+            reasons.append(f"Tight overlap separation ({min_sep_au:,.0f} AU) but elevated v_t = {vt:.2f} km/s "
+                           "(HJ 4608-type: possible orbital/inner-subsystem motion).")
+        elif high_ruwe:
+            reasons.append("High RUWE: inner multiplicity can corrupt parallax/PM; cannot safely call it optical.")
+        elif large_err and overlap:
+            reasons.append(f"Parallaxes overlap but distance errors are large (+/-{max(d1e, d2e):.1f} pc): "
+                           "equidistant assumption weak (HJ 4487 / STF 1652 / STF 2373 regime).")
+        else:
+            reasons.append("Not all evidence points to optical, so the pair stays on the list.")
+
+    print("\n" + "=" * 72)
+    print(f"FINAL VERDICT: {verdict}")
+    for r in reasons:
+        print(f"  - {r}")
+    if has_nss or high_ruwe:
+        print("  - Multiplicity note: possible hierarchical multiple if physical.")
+    print("=" * 72)
+    return verdict
+
+
+def main():
+    id1, id2 = get_user_input()
+    data1, data2 = fetch_pair_data(id1, id2)
+    if data1 and data2:
+        print_raw_data("PRIMARY", data1)
+        print_raw_data("SECONDARY", data2)
+        analyze_pair(data1, data2)
+    else:
+        print("\nError: Could not retrieve Gaia DR3 data for one or both source IDs.")
+
+
+if __name__ == "__main__":
+    main()
