@@ -2,25 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 pair_verdict.py - physical binary vs optical alignment for a Gaia DR3 pair.
-Combines Nugent 2022 (inverse-parallax distances, law of cosines 3D separation,
-parallax-error overlap -> minimized separation, 2,000 AU binary limit,
-Nouh & Sharaf d_max = 2500*M^1.54, Kepler-3 periods) with the amateur 3-step
-filter (parallax sigma/percent agreement, projected separation rho[arcsec]*
-d[pc] = AU with 2,000 / 15,000 / 20,000 AU tiers, proper-motion gatekeeper
-v_t = 0.00474047 * dPM[mas/yr] * d[pc] km/s, rescue rule, vetted RV).
-Observer rule: skip ONLY when all evidence points to optical.
-
-FINAL-REVIEW CHANGES (Partner check, all source-supported):
- (1) distance gate uses sigma when DR3 parallax_error exists; %/0.4-mas rules
-     are fallbacks only (doc critique: use dPlx in sigma units).
- (2) "too wide + distance fail" SKIP now requires a PM gate failure; rescue no
-     longer requires sep_wide (was dead code).
- (3) all SKIP branches guarded by not astrom_corrupt (RUWE>1.4, rho<1.5",
-     duplicated_source bias parallaxes - Tokovinin note + Nugent p.45).
- (4) rescue rule also fires for rho<5" or nsig<5 (else pct<25%) close-double
-     parallax bias (doc rescue note).
- (5) noisy_plx (parallax < 0.5 mas) blocks distance-based SKIPs (doc pre-check).
- (6) sigma_dmu propagated along the dPM vector, not quadrature-summed.
+Combines Nugent 2022 + the amateur 3-step filter; observer rule: skip ONLY when
+all evidence points to optical. Updated with the six high-impact changes from
+JDSO Vol 22 No 4 (Oct 2026), each marked by a one-line comment in the code.
 """
 
 import sys
@@ -46,21 +30,31 @@ COLUMNS = (
 )
 
 AU_PER_PC = 206265.0
-KMS_PER_MASYR_PC = 4.74047e-3   # km/s per (mas/yr * pc); 4.74047 km/s per (arcsec/yr * pc)
+KMS_PER_MASYR_PC = 4.74047e-3   # km/s per (mas/yr * pc)
 
 PLX_PRECHECK_LOW_MAS = 0.5
 PLX_PRECHECK_MID_MAS = 1.0
 REGIME_3D_PC = 150.0
-NSIGMA_LIMIT = 3.0
 PLX_PCT_LIMIT = 15.0
 PLX_ABS_FLOOR_MAS = 0.4
 SEP_TIGHT_AU = 2000.0
 SEP_CPM_AU = 15000.0
 SEP_WIDE_AU = 20000.0
+# JDSO 22(4)/El-Badry: absolute bound ceiling on projected separation = min(1 pc, Jacobi radius)
+SEP_ABS_CEILING_AU = 206265.0   # 1 pc
+JACOBI_COEF_PC = 1.35           # r_J = 1.35 * Mtot^(1/3) pc
+# JDSO 22(4)/El-Badry: close pairs (<4") have underestimated parallax errors -> b=6 sigma, else b=3
+SIGMA_B_FAR = 3.0
+SIGMA_B_CLOSE = 6.0
+SIGMA_CLOSE_SEP_ARCSEC = 4.0
+# JDSO 22(4)/El-Badry 2025: inflate errors for 1.25 < RUWE <= 1.4 (future Gaia release redefines RUWE)
+RUWE_INFLATE_LO = 1.25
+RUWE_INFLATE_FACTOR = 2.0
+# El-Badry Keplerian orbit allowance: dV_orb = 2.1 km/s * (s/1000 AU)^(-1/2)
+DV_ORB_COEF = 2.1
 VT_GOLD = 1.5
 VT_CPM = 3.0
 VT_KEEP = 5.0
-VT_ORBITAL = 8.0
 VT_GATE = 4.0
 VT_HARD_REJECT = 10.0
 RESCUE_VT = 1.5
@@ -85,7 +79,7 @@ def get_user_input():
     if len(sys.argv) >= 3:
         p_id, s_id = sys.argv[1].strip(), sys.argv[2].strip()
     else:
-        print("\n--- Gaia DR3 Pair Verdict (Nugent 2022 + 3-Step Method) ---")
+        print("\n--- Gaia DR3 Pair Verdict (Nugent 2022 + 3-Step + JDSO 22(4)) ---")
         p_id = input("Enter PRIMARY DR3 source_id:   ").strip()
         s_id = input("Enter SECONDARY DR3 source_id: ").strip()
     if not p_id or not s_id:
@@ -191,18 +185,25 @@ def escape_velocity_kms(a_au, m_tot):
 
 def analyze_pair(s1, s2):
     print("\n" + "=" * 72)
-    print("STEP-BY-STEP COMBINED ANALYSIS (Nugent 2022 + 3-Step Method)")
+    print("STEP-BY-STEP COMBINED ANALYSIS (Nugent 2022 + 3-Step + JDSO 22(4))")
     print("=" * 72)
 
     c1 = SkyCoord(ra=s1["ra"] * u.deg, dec=s1["dec"] * u.deg, frame="icrs")
     c2 = SkyCoord(ra=s2["ra"] * u.deg, dec=s2["dec"] * u.deg, frame="icrs")
     sep = c1.separation(c2).arcsec
     pa = c1.position_angle(c2).deg
+    # JDSO 22(4)/El-Badry: parallax sigma gate is b=6 for rho<4", b=3 otherwise
+    b_sig = SIGMA_B_CLOSE if sep < SIGMA_CLOSE_SEP_ARCSEC else SIGMA_B_FAR
 
     ruwe1, ruwe2 = _v(s1.get("ruwe"), 1.0), _v(s2.get("ruwe"), 1.0)
     high_ruwe = ruwe1 > RUWE_LIMIT or ruwe2 > RUWE_LIMIT
     dup_src = bool(s1.get("duplicated_source") or s2.get("duplicated_source"))
     astrom_corrupt = high_ruwe or sep < CLOSE_PAIR_SEP or dup_src
+    # JDSO 22(4)/El-Badry 2025: inflate parallax/PM errors when 1.25 < RUWE <= 1.4 per star
+    inf1 = RUWE_INFLATE_FACTOR if (RUWE_INFLATE_LO < ruwe1 <= RUWE_LIMIT) else 1.0
+    inf2 = RUWE_INFLATE_FACTOR if (RUWE_INFLATE_LO < ruwe2 <= RUWE_LIMIT) else 1.0
+    if inf1 > 1.0 or inf2 > 1.0:
+        print(f"[i] RUWE in (1.25, 1.4] -> parallax/PM errors inflated (star1 x{inf1:g}, star2 x{inf2:g}).")
     nss1 = int(s1["non_single_star"]) if _valid(s1.get("non_single_star")) else 0
     nss2 = int(s2["non_single_star"]) if _valid(s2.get("non_single_star")) else 0
     has_nss = nss1 > 0 or nss2 > 0
@@ -224,7 +225,8 @@ def analyze_pair(s1, s2):
         print("  observer rule: cannot confirm optical, so the pair stays).")
         return "KEEP (indeterminate)"
 
-    e1, e2 = _v(s1.get("parallax_error"), float("nan")), _v(s2.get("parallax_error"), float("nan"))
+    e1 = _v(s1.get("parallax_error"), float("nan")) * inf1
+    e2 = _v(s2.get("parallax_error"), float("nan")) * inf2
     nsig_ok = _valid(e1) and _valid(e2) and (e1 > 0 or e2 > 0)
 
     noisy_plx = p1 < PLX_PRECHECK_LOW_MAS or p2 < PLX_PRECHECK_LOW_MAS
@@ -257,9 +259,9 @@ def analyze_pair(s1, s2):
     print(f"  |d_plx| = {dplx:.4f} mas = {pct:.2f}% of mean  (<{PLX_PCT_LIMIT:.0f}% rule: "
           f"{'PASS' if pct < PLX_PCT_LIMIT else 'FAIL'})")
     if nsig_ok:
-        print(f"  sigma test: {nsig:.2f} sigma  (<{NSIGMA_LIMIT:.0f}: {'PASS' if nsig < NSIGMA_LIMIT else 'FAIL'})")
+        print(f"  sigma test: {nsig:.2f} sigma  (<{b_sig:.0f}: {'PASS' if nsig < b_sig else 'FAIL'})")
     print(f"  worked-example tolerance: {dplx:.4f} < max(0.4, 10%*mean) = {tol:.4f} mas: "
-          f"{'PASS' if tol_pass else 'FAIL'}")
+          f"{'PASS' if tol_pass else 'FAIL'})")
     print(f"  Nugent overlap: |d1-d2| = {delta_d:.4f} pc vs e1+e2 = {combined_e:.4f} pc -> {overlap}")
     if large_err:
         print(f"  [!] Nugent caution: distance uncertainty >= {NUGENT_LARGE_ERR_PC} pc "
@@ -284,6 +286,8 @@ def analyze_pair(s1, s2):
     print(f"  projected  rho*d_mean        : {proj_au:,.0f} AU")
     print(f"  law-of-cosines 3D (nominal) : {spatial_au:,.0f} AU")
     print(f"  minimum possible separation : {min_sep_au:,.0f} AU  [{min_note}]")
+    # JDSO 22(4): tiny historical PA/rho change is inconclusive for wide pairs (periods ~1e4-1e6 yr)
+    print('  Note: <1" PA/sep change over decades-centuries is inconclusive (wide orbits: P ~ 1e4-1e6 yr).')
     if mean_d > REGIME_3D_PC:
         sig_au = math.hypot(d1e, d2e) * AU_PER_PC
         print(f"  [!] >{REGIME_3D_PC:.0f} pc: parallax noise trap - line-of-sight 1-sigma is")
@@ -301,8 +305,8 @@ def analyze_pair(s1, s2):
         pa2 = math.degrees(math.atan2(s2["pmra"], s2["pmdec"])) % 360.0
         dpa = min(abs(pa1 - pa2), 360.0 - abs(pa1 - pa2))
         vt = KMS_PER_MASYR_PC * dmu * mean_d
-        sa2 = _v(s1.get("pmra_error")) ** 2 + _v(s2.get("pmra_error")) ** 2
-        sd2 = _v(s1.get("pmdec_error")) ** 2 + _v(s2.get("pmdec_error")) ** 2
+        sa2 = (_v(s1.get("pmra_error")) * inf1) ** 2 + (_v(s2.get("pmra_error")) * inf2) ** 2
+        sd2 = (_v(s1.get("pmdec_error")) * inf1) ** 2 + (_v(s2.get("pmdec_error")) * inf2) ** 2
         sig_dmu = (math.sqrt((dpmra ** 2 * sa2 + dpmdec ** 2 * sd2) / dmu ** 2)
                    if dmu > 0 else math.sqrt(0.5 * (sa2 + sd2)))
         vt_err = KMS_PER_MASYR_PC * sig_dmu * mean_d
@@ -310,8 +314,7 @@ def analyze_pair(s1, s2):
         print(f"  |PM| = {mu1:.3f} / {mu2:.3f} mas/yr toward PA {pa1:.2f} / {pa2:.2f} deg")
         print(f"  vector dPM = {dmu:.4f} +/- {sig_dmu:.4f} mas/yr; rPM = {rpm:.3f}; dir diff = {dpa:.2f} deg")
         print(f"  v_t = 0.00474047 * dPM[mas/yr] * d_mean[pc] = {vt:.3f} +/- {vt_err:.3f} km/s")
-        print(f"  tiers: gold <={VT_GOLD}, CPM <{VT_CPM}, keep <{VT_KEEP}, orbital <{VT_ORBITAL} (only if <2000 AU),")
-        print(f"         optical gate >={VT_GATE}, hard reject >{VT_HARD_REJECT} km/s")
+        print(f"  tiers: gold <={VT_GOLD}, CPM <{VT_CPM}, keep <{VT_KEEP}, hard reject >{VT_HARD_REJECT} km/s")
     else:
         dmu = mu1 = mu2 = rpm = dpa = vt = float("nan")
         vt_err = 0.0
@@ -339,32 +342,41 @@ def analyze_pair(s1, s2):
     m_pri = max(m1, m2)
     nouh_sharaf_au = 2500.0 * (m_pri ** 1.54)
     vesc_proj = escape_velocity_kms(proj_au, mtot)
+    # JDSO 22(4)/El-Badry: absolute stability ceiling = min(1 pc, Jacobi radius 1.35*Mtot^(1/3) pc), projected only
+    r_jacobi_au = JACOBI_COEF_PC * (mtot ** (1.0 / 3.0)) * AU_PER_PC
+    sep_ceiling_au = min(SEP_ABS_CEILING_AU, r_jacobi_au)
     print("\n[Step 5] Masses / binding / period (Nugent Eq. [1] & [2])")
     print(f"  rough masses ~ {m1:.2f} + {m2:.2f} = {mtot:.2f} Msun (from absolute G mag)")
     print(f"  Nouh & Sharaf d_max = 2500*M_pri^1.54 ~ {nouh_sharaf_au:,.0f} AU  (Nugent uses 2,000 AU limit)")
     print(f"  v_esc at projected sep: {vesc_proj:.2f} km/s (vs v_t = {vt:.2f} km/s if PM available)")
+    print(f"  absolute bound ceiling (projected): min(1 pc, r_J) = {sep_ceiling_au:,.0f} AU "
+          f"(r_J = {r_jacobi_au:,.0f} AU)")
     print(f"  Kepler-3 period: {kepler_period_yr(proj_au, mtot):,.0f} yr (projected), "
           f"{kepler_period_yr(spatial_au, mtot):,.0f} yr (nominal 3D)")
 
-    depth_consistent = overlap or (nsig < NSIGMA_LIMIT if nsig_ok else (pct < PLX_PCT_LIMIT or tol_pass))
-    depth_diff = (not overlap) and (nsig >= NSIGMA_LIMIT if nsig_ok else (pct >= PLX_PCT_LIMIT and not tol_pass))
-    clean_depth_diff = (not overlap) and nsig_ok and nsig >= 5.0
+    # JDSO 22(4): sigma gate b depends on separation (b_sig); clean resolution = b+2 sigma
+    depth_consistent = overlap or (nsig < b_sig if nsig_ok else (pct < PLX_PCT_LIMIT or tol_pass))
+    depth_diff = (not overlap) and (nsig >= b_sig if nsig_ok else (pct >= PLX_PCT_LIMIT and not tol_pass))
+    clean_depth_diff = (not overlap) and nsig_ok and nsig >= b_sig + 2.0
 
     sep_tight = (min_sep_au <= SEP_TIGHT_AU) or (proj_au <= SEP_TIGHT_AU)
     sep_wide = (min_sep_au <= SEP_WIDE_AU) or (proj_au <= SEP_WIDE_AU)
+    sep_plausible = proj_au <= sep_ceiling_au
     sep_cpm_tier = proj_au <= SEP_CPM_AU
 
     if pm_ok:
         gold = vt <= VT_GOLD
         cpm_pass = vt < VT_CPM
         keep_pass = vt < VT_KEEP
-        orbital_ok = sep_tight and vt < VT_ORBITAL
+        # El-Badry/JDSO 22(4) orbit-aware PM gate: pass if v_t <= dV_orb + 2*sigma, dV_orb = 2.1*(s/1000AU)^-0.5 km/s
+        dV_orb = DV_ORB_COEF * math.sqrt(1000.0 / proj_au) if proj_au > 0 else float("inf")
+        orbital_ok = vt <= dV_orb + 2.0 * vt_err
         bound_like = _valid(vesc_proj) and ((vt <= vesc_proj) or (vt - 2 * vt_err <= vesc_proj))
-        hard_fail = (vt > VT_HARD_REJECT) and (vt - 2 * vt_err > VT_KEEP)
+        hard_fail = (vt > VT_HARD_REJECT) and (vt - 2 * vt_err > VT_KEEP) and (not orbital_ok)
         gate_fail = (vt >= VT_GATE) and (not orbital_ok) and (not bound_like)
         rescue = (vt <= RESCUE_VT and min(mu1, mu2) >= RESCUE_PM_MIN and dpa <= RESCUE_DPA_DEG
                   and (astrom_corrupt or sep < RVS_BLEND_SEP
-                       or (nsig < 5.0 if nsig_ok else pct < RESCUE_PCT_MAX)))
+                       or (nsig < b_sig + 2.0 if nsig_ok else pct < RESCUE_PCT_MAX)))
     else:
         gold = cpm_pass = keep_pass = orbital_ok = bound_like = hard_fail = gate_fail = rescue = False
     nugent_close = overlap and min_sep_au <= SEP_TIGHT_AU and not large_err
@@ -373,37 +385,41 @@ def analyze_pair(s1, s2):
     print("EVIDENCE SUMMARY")
     print("=" * 72)
     print(f"  Distance gate : {'PASS' if depth_consistent else 'FAIL'} "
-          f"(overlap={overlap}, {nsig if nsig_ok else float('nan'):.2f} sigma, {pct:.1f}%)")
+          f"(overlap={overlap}, {nsig if nsig_ok else float('nan'):.2f} sigma vs b={b_sig:.0f}, {pct:.1f}%)")
     print(f"  Separation    : {'TIGHT <2000 AU' if sep_tight else ('WIDE <20000 AU' if sep_wide else '>20000 AU')} "
-          f"(projected {proj_au:,.0f} AU, min {min_sep_au:,.0f} AU)")
+          f"(projected {proj_au:,.0f} AU, min {min_sep_au:,.0f} AU, ceiling {sep_ceiling_au:,.0f} AU)")
     if pm_ok:
-        print(f"  PM gate       : v_t = {vt:.2f} +/- {vt_err:.2f} km/s, rPM = {rpm:.3f} -> "
-              f"{'GOLD' if gold else ('KEEP' if keep_pass else ('HARD FAIL' if hard_fail else 'marginal'))}")
+        print(f"  PM gate       : v_t = {vt:.2f} +/- {vt_err:.2f} km/s, rPM = {rpm:.3f}, "
+              f"dV_orb = {dV_orb:.2f} km/s -> "
+              f"{'GOLD' if gold else ('KEEP' if keep_pass or orbital_ok else ('HARD FAIL' if hard_fail else 'marginal'))}")
     else:
         print("  PM gate       : no data")
     if rescue and not depth_consistent:
         print("  PM rescue rule: ACTIVE")
 
     reasons = []
-    if clean_depth_diff and not rescue and min_sep_au > SEP_WIDE_AU and not astrom_corrupt and not noisy_plx:
-        verdict = "SKIP - OPTICAL ALIGNMENT (resolved depth separation)"
-        reasons.append(f"Parallaxes cleanly resolved at different depths ({nsig:.1f} sigma, {pct:.1f}%, no overlap; "
-                       f"min 3D sep {min_sep_au:,.0f} AU > {SEP_WIDE_AU:.0f} AU). Nugent: distance is the key factor - "
-                       "similar PMs do not bind stars parsecs apart (STF 1669AB/STF 1690 rule).")
-    elif depth_diff and not rescue and min_sep_au > SEP_WIDE_AU and (hard_fail or gate_fail) \
+    # Note: min_sep_au > SEP_WIDE_AU checks Nugent's closest-allowed 3D separation when resolved (> b+2 sigma);
+    # sep_ceiling_au is strictly a projected-separation ceiling (never applied to radial depth beyond 150 pc).
+    if clean_depth_diff and not rescue and (min_sep_au > SEP_WIDE_AU or mean_d > REGIME_3D_PC) \
             and not astrom_corrupt and not noisy_plx:
+        verdict = "SKIP - OPTICAL ALIGNMENT (resolved depth separation)"
+        reasons.append(f"Parallaxes cleanly resolved at different depths ({nsig:.1f} sigma >= {b_sig+2:.0f}, {pct:.1f}%, no overlap; "
+                       f"min 3D sep {min_sep_au:,.0f} AU). Nugent: distance is the key "
+                       "factor - similar PMs do not bind stars parsecs apart (STF 1669AB/STF 1690 rule).")
+    elif depth_diff and not rescue and (min_sep_au > SEP_WIDE_AU or mean_d > REGIME_3D_PC) \
+            and (hard_fail or gate_fail) and not astrom_corrupt and not noisy_plx:
         verdict = "SKIP - OPTICAL ALIGNMENT (depth + velocity mismatch)"
-        reasons.append(f"Distances disagree ({nsig:.1f} sigma, {pct:.1f}%) with min separation {min_sep_au:,.0f} AU, "
-                       f"and relative speed v_t = {vt:.2f} km/s is too high.")
-    elif pm_ok and hard_fail and not bound_like and not rescue and not nugent_close and not astrom_corrupt:
+        reasons.append(f"Distances disagree ({nsig:.1f} sigma >= {b_sig:.0f}, {pct:.1f}%) with min separation {min_sep_au:,.0f} AU, "
+                       f"and relative speed v_t = {vt:.2f} km/s fails orbit-aware PM gate.")
+    elif pm_ok and hard_fail and not bound_like and not orbital_ok and not rescue and not nugent_close and not astrom_corrupt:
         verdict = "SKIP - OPTICAL FLYBY (high relative velocity)"
-        reasons.append(f"v_t = {vt:.2f} km/s > {VT_HARD_REJECT:.0f} km/s; random field stars pass at 20-60 km/s; "
-                       f"far above v_esc = {vesc_proj:.2f} km/s at {proj_au:,.0f} AU.")
-    elif not sep_wide and not depth_consistent and not rescue and pm_ok and (hard_fail or gate_fail) \
+        reasons.append(f"v_t = {vt:.2f} km/s > {VT_HARD_REJECT:.0f} km/s (and exceeds dV_orb + 2*sigma); "
+                       f"random field stars pass at 20-60 km/s; far above v_esc = {vesc_proj:.2f} km/s at {proj_au:,.0f} AU.")
+    elif not sep_plausible and not depth_consistent and not rescue and pm_ok and (hard_fail or gate_fail) \
             and not astrom_corrupt and not noisy_plx:
         verdict = "SKIP - OPTICAL ALIGNMENT (too wide + distances/PM disagree)"
-        reasons.append(f"Separation {proj_au:,.0f} AU exceeds the {SEP_WIDE_AU:.0f} AU wide limit, parallaxes "
-                       f"disagree ({pct:.1f}%, {nsig:.1f} sigma), and v_t = {vt:.2f} km/s fails PM gate.")
+        reasons.append(f"Projected separation {proj_au:,.0f} AU exceeds the bound ceiling min(1 pc, r_J) = {sep_ceiling_au:,.0f} AU, "
+                       f"parallaxes disagree ({pct:.1f}%, {nsig:.1f} sigma), and v_t = {vt:.2f} km/s fails PM gate.")
     elif depth_consistent and sep_tight and pm_ok and (gold or keep_pass or orbital_ok or bound_like) \
             and not (large_err and not gold):
         verdict = "KEEP - HIGH PRIORITY (prime physical binary candidate, < 2,000 AU)"
@@ -413,14 +429,14 @@ def analyze_pair(s1, s2):
         verdict = "KEEP - RESCUED BY PROPER MOTION (close-double parallax bias likely)"
         reasons.append(f"Parallax slightly off ({pct:.1f}%, {nsig:.2f} sigma) but v_t = {vt:.2f} km/s, both |PM| "
                        f">= {RESCUE_PM_MIN:.0f} mas/yr, direction diff {dpa:.1f} deg: matching PM rescues it.")
-    elif depth_consistent and sep_wide and pm_ok and (gold or cpm_pass or bound_like):
+    elif depth_consistent and sep_wide and pm_ok and (gold or cpm_pass or orbital_ok or bound_like):
         tier = "2,000-15,000 AU CPM tier" if sep_cpm_tier else "15,000-20,000 AU"
         verdict = f"KEEP - WIDE CPM / PHYSICAL PAIR ({tier})"
         reasons.append(f"Consistent distance, separation {proj_au:,.0f} AU (beyond Nugent's 2,000 AU orbital limit, "
                        f"so little PA/sep motion expected), co-moving v_t = {vt:.2f} km/s.")
         if large_err:
             reasons.append("Caution: large distance errors - classification rests mainly on co-motion.")
-    elif depth_consistent and not sep_wide and pm_ok and gold:
+    elif depth_consistent and not sep_wide and pm_ok and (gold or orbital_ok):
         verdict = "KEEP - ULTRA-WIDE CO-MOVING PAIR (> 20,000 AU)"
         reasons.append(f"Beyond the wide-binary gate but identical distance and v_t = {vt:.2f} km/s: common-origin "
                        "co-moving pair (Jimenez-Esteban regime), not a random optical alignment.")
