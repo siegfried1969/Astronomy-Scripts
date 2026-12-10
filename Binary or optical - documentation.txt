@@ -1,0 +1,102 @@
+Here is the full documentation again, now with a dedicated deep-dive section on the parallax noise trap — including a step-by-step numeric walkthrough of how a law-of-cosines result of ~954,457 AU can still be a real <2,000 AU pair.
+
+---
+
+# How the Pair Verdict Script Decides "Binary or Optical?" — A Plain-Language Guide
+
+## The big question
+
+When you see two stars close together in the sky, they are either:
+- **physically associated** — actually near each other in space, orbiting their common center of mass (a "binary" or wide "co-moving pair"), or
+- **an optical alignment** — two unrelated stars that just happen to lie along the same line of sight, like two cars on a highway seen from the side.
+
+The script's only job is to answer that one question for a pair of Gaia DR3 stars. Its guiding rule (the "observer's rule"): **a pair is only discarded as optical when *every* piece of evidence points that way.** If anything suggests the stars might be physically connected, the pair stays on your observing list.
+
+## What you give it, what it fetches
+
+You enter the two Gaia DR3 `source_id`s. The script downloads from Gaia: position, **parallax** (the tiny apparent wobble of a star caused by Earth's orbit — bigger wobble = closer star), **proper motion** (how the star drifts across the sky each year), radial velocity, brightness, temperature, RUWE (a "data quality score"), and multiplicity flags.
+
+## Step 0 — Is the data trustworthy? (the "why": bad data lies)
+
+- **RUWE > 1.4** means Gaia's fit was poor — often because the star has a hidden close companion that wobbles it. Such wobble can *fake* a distance gap between the two stars. The script warns loudly, and corrupted astrometry is never allowed to produce a "skip" verdict.
+- **RUWE between 1.25 and 1.4**: the error bars are inflated ×2, because Gaia slightly underestimates errors there (a 2026 JDSO refinement).
+- **Very close pairs (< 1.5″)** and **duplicated sources** get a caution flag, because Gaia can blend them.
+- **Spectroscopic-binary flags** matter later for radial velocity (see Step 5).
+
+## Step 1 — How far away is each star? (the "why": distance is the decider)
+
+Parallax is converted to distance with `d = 1000 / parallax(mas)` pc. Then the script compares the two distances several ways at once:
+
+- **Nugent's overlap test**: do the two distance *error bars* overlap? If yes, the stars *could* be at the same distance.
+- **Sigma test**: is the parallax difference less than the combined uncertainty? The threshold is **6σ for pairs closer than 4″** (Gaia underestimates errors for close pairs) and **3σ otherwise**.
+- **Percentage test**: parallaxes within 15% of each other (a distance-independent way of saying "same distance").
+
+### The Parallax Noise Trap, in depth (the hardest part)
+
+**The trap.** Gaia does not measure distance directly — it measures an *angle* (parallax, in milliarcseconds, mas). Distance is 1000 ÷ parallax. The problem: every measurement has a small error, say σ = 0.02–0.03 mas for a bright star. When you invert a small angle with a small error, the error in the *distance* explodes as the star gets farther away — it grows roughly like **d²**. In AU terms, the line-of-sight uncertainty is σ_d × 206,265 AU, and σ_d itself grows with distance squared.
+
+**Worked example (WDS 0129034+534243).** Gaia parallaxes: 2.34 mas and 2.44 mas, each with ~0.02–0.03 mas error.
+- Distances: 1000/2.34 = **427.4 pc**, 1000/2.44 = **409.8 pc**. Nominal distance gap: 17.5 pc.
+- Feed both distances and the 3.85″ angle into the law of cosines: you get a nominal 3D separation of **~954,457 AU (4.63 pc)** — which looks enormous and would fail any "< 2,000 AU" test by a factor of ~600.
+- **But** each distance carries ±~3 pc of error (±~620,000 AU each). The *difference* of the two distances has an error bar of ±4.55 pc = **±939,428 AU**. So the honest statement is "the stars are 954,457 ± 939,428 AU apart along the line of sight" — i.e. **1.01σ, statistically indistinguishable from zero**. The 954,457 AU number is mostly *measurement noise*, not real separation. Two stars at *exactly* the same distance would still show a gap this big about a third of the time, purely by chance.
+- That is why the report that converted this noise into "Strong optical alignment" was wrong, and why the script **never** applies a fixed AU cutoff to the radial (line-of-sight) depth beyond ~150 pc. At 412 pc, Gaia's parallax error bar (±939,000 AU) is ~600× wider than the projected separation (1,587 AU) — any radial AU cut there measures the size of Gaia's error bar, not the stars.
+
+**Why the separation can still be < 2,000 AU.** The law of cosines needs the *true* distances of both stars, which we don't have — we only have noisy estimates. But we do know two robust things:
+1. **Sky-plane (projected) separation:** `ρ″ × d_pc = AU` — 3.85″ × 412 pc ≈ **1,587 AU**. This uses only angles and the (well-measured) mean distance; it contains no radial noise at all. It is a *lower limit* on the true 3D separation, and it already lands under 2,000 AU.
+2. **Nugent's "minimized separation" trick:** since the two distance error bars overlap (1.01σ), it is *allowed* that both stars are at the same distance. If they are equidistant, the 3D separation equals exactly the projected one: ρ″ × common distance ≈ 1,587 AU. The script therefore reports the **minimum separation consistent with the data** (~1,600 AU here) alongside the noisy nominal one (~954,457 AU), and bases the verdict on the minimum — because the question is "could these be bound?", not "what is the most pessimistic number?".
+
+**The analogy.** Imagine two fireflies 1 meter apart on a foggy night, photographed from 400 m away. Each photo locates a firefly with ±4 m of blur along your line of sight. A naive calculation might put them 4.6 m apart in "depth" — but the blur is ±4.5 m, so you cannot claim any depth separation at all. What you *can* measure reliably is their sideways offset on the photo: 1 m. The script does exactly this: trusts the sideways (sky-plane) number, treats the depth number as noise unless the error bars prove otherwise (no overlap + ≥3σ apart ⇒ the depth gap is real, and then the pair really is optical).
+
+**Why this matters for observing.** The old approach — "reject if |d1 − d2| in AU > 10,000" — is exactly this trap: at 400 pc, a normal 0.1 mas wobble becomes 3.6 million AU of fake depth, rejecting nearly every real binary beyond ~30 light-years. The σ-based and percentage-based parallax tests scale naturally with distance, so they don't have this failure mode.
+
+## Step 2 — How far apart are they on the sky, and in 3D?
+
+- **Projected separation**: `ρ″ × d_pc = AU` directly (arcseconds × parsecs = AU — no extra conversion needed). This is the safe, sky-plane number.
+- **Law of cosines 3D separation**: using both distances and the angle between the stars, `c = √(a² + b² − 2ab·cos θ)` — printed, but at >150 pc flagged as noise-dominated in the radial direction.
+- **Minimum possible separation** (Nugent's key trick): if the distance error bars overlap, assume both stars are equidistant (the closest allowed distance) — this *minimizes* the separation: `ρ″ × common distance`. If they don't overlap, the minimum is the 3D distance at the closest error-bar approach.
+- If the parallaxes are very noisy (< 0.5 mas, i.e. beyond ~2000 pc), distance-based conclusions are explicitly downgraded.
+- A printed note reminds you that **seeing almost no change in position angle/separation over decades proves nothing** — wide pairs have orbital periods of tens of thousands to millions of years.
+
+## Step 3 — Are they moving together? (the "gatekeeper")
+
+The script takes the **vector** difference of the two proper motions, Δμ (Gaia's pmra already includes the sky-projection correction, so they subtract directly), and converts it to a real sideways speed difference at the pair's **mean** distance (using one star's own distance would inject parallax noise into the velocity — the same trap as above):
+
+**v_t = 0.00474 × Δμ(mas/yr) × d_mean(pc) km/s**
+
+For the example: Δμ = 0.014 mas/yr at 412 pc → v_t ≈ **0.03 km/s** — essentially zero.
+
+- **Why this is the best optical filter**: two random field stars fly past each other at 20–60 km/s, while a physical pair moves together within a few km/s. It's essentially impossible for an optical coincidence to match proper motions this closely.
+- Thresholds: gold-standard ≤ 1.5 km/s; keep < 5 km/s; hard reject > 10 km/s.
+- **Orbit-aware allowance (El-Badry 2026)**: a real binary also has *orbital* motion, so the script computes the maximum orbital speed difference `dV_orb = 2.1 km/s × (s/1000 AU)^−1/2` at the projected separation and passes the pair if `v_t ≤ dV_orb + 2σ`. A pair passing this gate can never be skipped as a "flyby".
+- **Rescue rule**: if v_t is tiny (≤1.5 km/s) and both stars have large proper motions (≥15 mas/yr) in nearly the same direction (≤5° apart), the pair is kept even if the parallax test is slightly off — close doubles sometimes confuse Gaia's parallax, and matching motion rescues them. The rescue can never override a *cleanly resolved* multi-parsec depth gap (that's what saves cases like STF 1669AB, where identical proper motions still meant stars 9.5 pc apart).
+
+## Step 4 — Radial velocities: helpful, but never decisive
+
+If both stars have Gaia RVs, the difference is printed — but it is **only a supporting diagnostic**, never a reason to skip. Why: Gaia's slitless spectrograph blends the spectra of pairs closer than ~5″, and a star flagged as a spectroscopic binary has an RV that reflects its *inner* orbit, not the pair's motion. In the example, star A is flagged "Spectroscopic Binary" and its single-epoch RV produced a spurious 6.15 km/s difference — which is exactly what made the external report wrongly call the pair "unbound". As Nugent showed, similar velocities alone don't prove binarity either — distance remains the key factor.
+
+## Step 5 — Masses, escape velocity, orbital period, and the absolute ceiling
+
+- Rough masses come from each star's absolute brightness (distance modulus + mass–luminosity relation).
+- **Escape velocity** `v_esc = √(2GM/r)` at the projected separation tells you the speed needed to leave the system (for the example: ~1.75 km/s at 1,587 AU, vs. observed v_t ≈ 0.03 km/s → comfortably bound); the script checks whether the observed v_t is below it ("bound-compatible").
+- **Kepler's 3rd law** gives the orbital period, `P = √(a³/M_total)` (~38,000 yr for the example) — this explains why wide pairs show no measurable motion for centuries.
+- **Nouh & Sharaf limit** `d_max = 2500·M_pri^1.54` AU is printed next to the 2,000 AU "tight binary" tier.
+- **Absolute stability ceiling (El-Badry/Jacobi, 2026)**: a pair cannot stay bound if its *projected* separation exceeds both **1 pc (206,265 AU)** and the **Jacobi radius** `r_J ≈ 1.35·(M_total)^⅓ pc` (beyond which the Galaxy's tidal field rips the pair apart). The script uses `min(1 pc, r_J)` — applied **only to the projected (sky-plane) separation**, never to the noisy radial depth (another place where applying it to the radial component would be the noise trap again).
+
+## Step 6 — The verdict
+
+All evidence is summarized, then one of these is printed:
+
+| Verdict | Meaning |
+|---|---|
+| **SKIP – optical** (4 possible reasons) | Only when distances are cleanly resolved apart *and* separation/velocity fail — all evidence says optical |
+| **KEEP – high priority (< 2,000 AU)** | Same distance + tight separation + bound-compatible motion |
+| **KEEP – rescued by proper motion** | Parallax slightly off, but motion matches perfectly |
+| **KEEP – wide CPM pair (2,000–20,000 AU)** | Same distance, co-moving, too wide for fast orbital motion |
+| **KEEP – ultra-wide co-moving (> 20,000 AU)** | Common-origin pair, still not a chance alignment |
+| **KEEP – questionable** | Mixed evidence — the observer's rule keeps it on the list |
+
+## The one-paragraph summary
+
+The script asks three plain questions in order of reliability: **Are they moving together?** (proper-motion gatekeeper — the best optical filter), **Are they at the same distance?** (parallax within error bars in σ or %, never a fixed AU depth cut — that is the parallax noise trap), **Are they close enough to be bound?** (projected separation ρ″×d vs. 2,000 / 20,000 AU tiers and the 1 pc / Jacobi-radius ceiling, plus escape velocity and Kepler period as sanity checks). Radial velocities and quality flags (RUWE, spectroscopic binaries, close pairs) only refine the picture and can never by themselves condemn a pair. And it only ever says "optical — skip" when *everything* agrees on that.
+
+---
