@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 pair_verdict.py - physical binary vs optical alignment for a Gaia DR3 pair.
-Combines Nugent 2022 + the amateur 3-step filter; observer rule: skip ONLY when
-all evidence points to optical. Updated with the six high-impact changes from
-JDSO Vol 22 No 4 (Oct 2026), each marked by a one-line comment in the code.
+Combines Nugent 2022 + the amateur 3-step filter + JDSO Vol 22 No 4 (Oct 2026),
+with strict pass criteria: pairs must pass distance and proper-motion gates to
+be kept (no PM rescue override, no RUWE veto over resolved depth separations,
+and questionable/unconfirmed pairs are skipped).
 """
 
 import sys
@@ -57,10 +58,6 @@ VT_CPM = 3.0
 VT_KEEP = 5.0
 VT_GATE = 4.0
 VT_HARD_REJECT = 10.0
-RESCUE_VT = 1.5
-RESCUE_PM_MIN = 15.0
-RESCUE_DPA_DEG = 5.0
-RESCUE_PCT_MAX = 25.0
 NUGENT_LARGE_ERR_PC = 2.5
 RUWE_LIMIT = 1.4
 RVS_BLEND_SEP = 5.0
@@ -131,9 +128,12 @@ def decode_nss(nss_val):
         return "0 (single-star solution)"
     code = int(nss_val)
     labels = []
-    if code & 1: labels.append("Astrometric Binary")
-    if code & 2: labels.append("Spectroscopic Binary (SB)")
-    if code & 4: labels.append("Eclipsing Binary")
+    if code & 1:
+        labels.append("Astrometric Binary")
+    if code & 2:
+        labels.append("Spectroscopic Binary (SB)")
+    if code & 4:
+        labels.append("Eclipsing Binary")
     return f"{code} ({', '.join(labels)})"
 
 
@@ -221,9 +221,8 @@ def analyze_pair(s1, s2):
     has_plx = _valid(p1) and _valid(p2) and p1 > 0 and p2 > 0
     if not has_plx:
         print("\n[!] Missing/non-positive parallax -> distance tests impossible.")
-        print("FINAL VERDICT: KEEP ON LIST (INDETERMINATE - insufficient parallax data;")
-        print("  observer rule: cannot confirm optical, so the pair stays).")
-        return "KEEP (indeterminate)"
+        print("FINAL VERDICT: SKIP - INDETERMINATE (insufficient parallax data to confirm physical pair).")
+        return "SKIP (indeterminate)"
 
     e1 = _v(s1.get("parallax_error"), float("nan")) * inf1
     e2 = _v(s2.get("parallax_error"), float("nan")) * inf2
@@ -234,7 +233,7 @@ def analyze_pair(s1, s2):
         print(f"\n[!] Pre-check: parallax < {PLX_PRECHECK_LOW_MAS} mas (d > ~2000 pc): Gaia")
         print("    parallaxes too noisy for simple filtering; treat distance tests cautiously.")
     elif p1 < PLX_PRECHECK_MID_MAS or p2 < PLX_PRECHECK_MID_MAS:
-        print(f"\n[i] Pre-check: parallax 0.5-1.0 mas (1000-2000 pc); rely on sigma & PM gates.")
+        print("\n[i] Pre-check: parallax 0.5-1.0 mas (1000-2000 pc); rely on sigma & PM gates.")
 
     d1 = 1000.0 / p1
     d2 = 1000.0 / p2
@@ -325,13 +324,13 @@ def analyze_pair(s1, s2):
     if _valid(rv1) and _valid(rv2):
         drv = abs(rv1 - rv2)
         print(f"  RV = {rv1:.2f} / {rv2:.2f} km/s -> |dRV| = {drv:.2f} km/s")
-        reasons = []
+        reasons_rv = []
         if has_sb or has_nss or high_ruwe:
-            reasons.append("non_single_star/SB/high RUWE (inner orbital wobble)")
+            reasons_rv.append("non_single_star/SB/high RUWE (inner orbital wobble)")
         if sep < RVS_BLEND_SEP:
-            reasons.append(f"rho = {sep:.2f}\" < 5\" (slitless RVS spectral blending)")
-        if reasons:
-            print("  [!] RV not trusted here: " + "; ".join(reasons))
+            reasons_rv.append(f"rho = {sep:.2f}\" < 5\" (slitless RVS spectral blending)")
+        if reasons_rv:
+            print("  [!] RV not trusted here: " + "; ".join(reasons_rv))
         print("  Per Nugent, similar PM/RV alone is NOT proof of binarity; RV never declares optical.")
     else:
         print("  RV not available for both stars (2D gates used).")
@@ -374,11 +373,9 @@ def analyze_pair(s1, s2):
         bound_like = _valid(vesc_proj) and ((vt <= vesc_proj) or (vt - 2 * vt_err <= vesc_proj))
         hard_fail = (vt > VT_HARD_REJECT) and (vt - 2 * vt_err > VT_KEEP) and (not orbital_ok)
         gate_fail = (vt >= VT_GATE) and (not orbital_ok) and (not bound_like)
-        rescue = (vt <= RESCUE_VT and min(mu1, mu2) >= RESCUE_PM_MIN and dpa <= RESCUE_DPA_DEG
-                  and (astrom_corrupt or sep < RVS_BLEND_SEP
-                       or (nsig < b_sig + 2.0 if nsig_ok else pct < RESCUE_PCT_MAX)))
     else:
-        gold = cpm_pass = keep_pass = orbital_ok = bound_like = hard_fail = gate_fail = rescue = False
+        dV_orb = float("nan")
+        gold = cpm_pass = keep_pass = orbital_ok = bound_like = hard_fail = gate_fail = False
     nugent_close = overlap and min_sep_au <= SEP_TIGHT_AU and not large_err
 
     print("\n" + "=" * 72)
@@ -394,29 +391,25 @@ def analyze_pair(s1, s2):
               f"{'GOLD' if gold else ('KEEP' if keep_pass or orbital_ok else ('HARD FAIL' if hard_fail else 'marginal'))}")
     else:
         print("  PM gate       : no data")
-    if rescue and not depth_consistent:
-        print("  PM rescue rule: ACTIVE")
 
     reasons = []
     # Note: min_sep_au > SEP_WIDE_AU checks Nugent's closest-allowed 3D separation when resolved (> b+2 sigma);
     # sep_ceiling_au is strictly a projected-separation ceiling (never applied to radial depth beyond 150 pc).
-    if clean_depth_diff and not rescue and (min_sep_au > SEP_WIDE_AU or mean_d > REGIME_3D_PC) \
-            and not astrom_corrupt and not noisy_plx:
+    if clean_depth_diff and (min_sep_au > SEP_WIDE_AU or mean_d > REGIME_3D_PC) and not noisy_plx:
         verdict = "SKIP - OPTICAL ALIGNMENT (resolved depth separation)"
         reasons.append(f"Parallaxes cleanly resolved at different depths ({nsig:.1f} sigma >= {b_sig+2:.0f}, {pct:.1f}%, no overlap; "
                        f"min 3D sep {min_sep_au:,.0f} AU). Nugent: distance is the key "
                        "factor - similar PMs do not bind stars parsecs apart (STF 1669AB/STF 1690 rule).")
-    elif depth_diff and not rescue and (min_sep_au > SEP_WIDE_AU or mean_d > REGIME_3D_PC) \
-            and (hard_fail or gate_fail) and not astrom_corrupt and not noisy_plx:
+    elif depth_diff and (min_sep_au > SEP_WIDE_AU or mean_d > REGIME_3D_PC) \
+            and (hard_fail or gate_fail) and not noisy_plx:
         verdict = "SKIP - OPTICAL ALIGNMENT (depth + velocity mismatch)"
         reasons.append(f"Distances disagree ({nsig:.1f} sigma >= {b_sig:.0f}, {pct:.1f}%) with min separation {min_sep_au:,.0f} AU, "
                        f"and relative speed v_t = {vt:.2f} km/s fails orbit-aware PM gate.")
-    elif pm_ok and hard_fail and not bound_like and not orbital_ok and not rescue and not nugent_close and not astrom_corrupt:
+    elif pm_ok and hard_fail and not bound_like and not orbital_ok and not nugent_close:
         verdict = "SKIP - OPTICAL FLYBY (high relative velocity)"
         reasons.append(f"v_t = {vt:.2f} km/s > {VT_HARD_REJECT:.0f} km/s (and exceeds dV_orb + 2*sigma); "
                        f"random field stars pass at 20-60 km/s; far above v_esc = {vesc_proj:.2f} km/s at {proj_au:,.0f} AU.")
-    elif not sep_plausible and not depth_consistent and not rescue and pm_ok and (hard_fail or gate_fail) \
-            and not astrom_corrupt and not noisy_plx:
+    elif not sep_plausible and not depth_consistent and pm_ok and (hard_fail or gate_fail) and not noisy_plx:
         verdict = "SKIP - OPTICAL ALIGNMENT (too wide + distances/PM disagree)"
         reasons.append(f"Projected separation {proj_au:,.0f} AU exceeds the bound ceiling min(1 pc, r_J) = {sep_ceiling_au:,.0f} AU, "
                        f"parallaxes disagree ({pct:.1f}%, {nsig:.1f} sigma), and v_t = {vt:.2f} km/s fails PM gate.")
@@ -425,33 +418,34 @@ def analyze_pair(s1, s2):
         verdict = "KEEP - HIGH PRIORITY (prime physical binary candidate, < 2,000 AU)"
         reasons.append(f"Consistent distance ({pct:.1f}%, {nsig:.2f} sigma), tight separation "
                        f"({min_sep_au:,.0f} AU min / {proj_au:,.0f} AU projected), bound-compatible v_t = {vt:.2f} km/s.")
-    elif rescue and not depth_consistent:
-        verdict = "KEEP - RESCUED BY PROPER MOTION (close-double parallax bias likely)"
-        reasons.append(f"Parallax slightly off ({pct:.1f}%, {nsig:.2f} sigma) but v_t = {vt:.2f} km/s, both |PM| "
-                       f">= {RESCUE_PM_MIN:.0f} mas/yr, direction diff {dpa:.1f} deg: matching PM rescues it.")
-    elif depth_consistent and sep_wide and pm_ok and (gold or cpm_pass or orbital_ok or bound_like):
+    elif depth_consistent and sep_wide and pm_ok and (gold or cpm_pass or orbital_ok or bound_like) \
+            and not (large_err and not gold):
         tier = "2,000-15,000 AU CPM tier" if sep_cpm_tier else "15,000-20,000 AU"
         verdict = f"KEEP - WIDE CPM / PHYSICAL PAIR ({tier})"
         reasons.append(f"Consistent distance, separation {proj_au:,.0f} AU (beyond Nugent's 2,000 AU orbital limit, "
                        f"so little PA/sep motion expected), co-moving v_t = {vt:.2f} km/s.")
         if large_err:
             reasons.append("Caution: large distance errors - classification rests mainly on co-motion.")
-    elif depth_consistent and not sep_wide and pm_ok and (gold or orbital_ok):
+    elif depth_consistent and sep_plausible and not sep_wide and pm_ok and (gold or orbital_ok):
         verdict = "KEEP - ULTRA-WIDE CO-MOVING PAIR (> 20,000 AU)"
         reasons.append(f"Beyond the wide-binary gate but identical distance and v_t = {vt:.2f} km/s: common-origin "
                        "co-moving pair (Jimenez-Esteban regime), not a random optical alignment.")
     else:
-        verdict = "KEEP - QUESTIONABLE (mixed evidence; observer rule keeps the pair)"
-        if nugent_close and pm_ok and not gold:
+        verdict = "SKIP - QUESTIONABLE / UNCONFIRMED (insufficient evidence for physical binarity)"
+        if not depth_consistent:
+            reasons.append(f"Parallaxes do not agree ({pct:.1f}%, {nsig:.2f} sigma, overlap={overlap}); "
+                           "matching PM or elevated RUWE does not override a distance mismatch.")
+        elif nugent_close and pm_ok and not gold:
             reasons.append(f"Tight overlap separation ({min_sep_au:,.0f} AU) but elevated v_t = {vt:.2f} km/s "
-                           "(HJ 4608-type: possible orbital/inner-subsystem motion).")
-        elif high_ruwe:
-            reasons.append("High RUWE: inner multiplicity can corrupt parallax/PM; cannot safely call it optical.")
+                           "(fails PM gate; possible flyby or unconfirmed subsystem).")
         elif large_err and overlap:
             reasons.append(f"Parallaxes overlap but distance errors are large (+/-{max(d1e, d2e):.1f} pc): "
-                           "equidistant assumption weak (HJ 4487 / STF 1652 / STF 2373 regime).")
+                           "equidistant assumption too weak (Nugent HJ 4487 / STF 1652 / STF 2373 rule).")
         else:
-            reasons.append("Not all evidence points to optical, so the pair stays on the list.")
+            reasons.append("Mixed or insufficient evidence to confirm a physical binary.")
+
+    if astrom_corrupt and verdict.startswith("SKIP"):
+        reasons.append("Note: high RUWE / close-pair flag present; Gaia single-star parallax may carry extra uncertainty.")
 
     print("\n" + "=" * 72)
     print(f"FINAL VERDICT: {verdict}")
