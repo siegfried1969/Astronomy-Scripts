@@ -23,7 +23,7 @@ warnings.filterwarnings("ignore", category=u.UnitsWarning)
 
 TARGET_TABLE = "gaiadr4.gaia_source"
 # DR4: teff_gspphot is now "teff" (aliased so the rest of the script is unchanged).
-# non_single_star and duplicated_source are not in DR4 gaia_source.
+# non_single_star and duplicated_source are fetched separately (fetch_flags).
 COLUMNS = (
     "source_id, ra, dec, parallax, parallax_error, "
     "pmra, pmdec, pmra_error, pmdec_error, "
@@ -91,6 +91,32 @@ def get_user_input():
         sys.exit("Error: Source IDs must be integers.")
 
 
+def fetch_flags(id1, id2):
+    """One indexed query for the NSS bit flag and duplicated_source (no nss_* scans)."""
+    query = (
+        "SELECT f.source_id, f.non_single_star, a.duplicated_source "
+        "FROM gaiadr4.all_source_flags AS f "
+        "JOIN gaiadr4.all_source_astrometry AS a ON a.source_id = f.source_id "
+        f"WHERE f.source_id IN ({id1}, {id2})"
+    )
+    try:
+        flags = {}
+        for row in Gaia.launch_job(query).get_results():
+            nss, dup = row["non_single_star"], row["duplicated_source"]
+            raw = 0 if np.ma.is_masked(nss) else int(nss)
+            flags[int(row["source_id"])] = {
+                # bits 1/2/4 = astrometric/spectroscopic/eclipsing, as in DR3
+                "non_single_star": raw & 7,
+                # higher bits (resolved pair) are NOT an inner companion
+                "nss_resolved": bool(raw & 8),
+                "duplicated_source": False if np.ma.is_masked(dup) else bool(dup),
+            }
+        return flags
+    except Exception as e:
+        print(f"Flag query failed, NSS/duplicate checks skipped: {e}")
+        return {}
+
+
 def fetch_pair_data(id1, id2):
     print("\n... Fetching raw data from Gaia DR4 ...")
     query = f"SELECT {COLUMNS} FROM {TARGET_TABLE} WHERE source_id IN ({id1}, {id2})"
@@ -119,7 +145,11 @@ def fetch_pair_data(id1, id2):
         rows_by_id = {int(row["source_id"]): row for row in results}
         if id1 not in rows_by_id or id2 not in rows_by_id:
             return None, None
-        return clean_row(rows_by_id[id1]), clean_row(rows_by_id[id2])
+        flags = fetch_flags(id1, id2)
+        d1, d2 = clean_row(rows_by_id[id1]), clean_row(rows_by_id[id2])
+        d1.update(flags.get(id1, {}))
+        d2.update(flags.get(id2, {}))
+        return d1, d2
     except Exception as e:
         print(f"Query Error: {e}")
         return None, None
@@ -154,7 +184,15 @@ def print_raw_data(label, s):
     t = f"{s['teff_gspphot']:.0f} K" if _valid(s.get("teff_gspphot")) else "N/A"
     print(f"  G mag/Teff: {g} / {t}")
     print(f"  RUWE      : {_v(s.get('ruwe'), 1.0):.3f}")
-    print("  non_single_star: not checked (column not in DR4 gaia_source)")
+    if "non_single_star" in s:
+        print(f"  non_single_star: {decode_nss(s['non_single_star'])}")
+        if s.get("nss_resolved"):
+            print("  [i] Also flagged in DR4 resolved-pair results (not counted as an inner companion).")
+        if s["non_single_star"] and not _valid(s.get("parallax")):
+            print("  [!] No parallax in gaia_source: known DR4 issue for some NSS solutions;")
+            print("      the value may be in the nss_* tables.")
+    else:
+        print("  non_single_star: not checked (flag query failed)")
     if s.get("duplicated_source"):
         print("  duplicated_source: True (possible close-pair processing issue)")
 
